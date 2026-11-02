@@ -1,0 +1,189 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>content-aware-resize demo</title>
+  <style>
+    :root { color-scheme: light dark; font-family: system-ui, sans-serif; }
+    body { margin: 0 auto; max-width: 1100px; padding: 16px; }
+    .controls { display: flex; flex-wrap: wrap; gap: 12px 24px; align-items: center; margin: 12px 0; }
+    label { display: inline-flex; gap: 8px; align-items: center; }
+    input[type=range] { width: 180px; }
+    .stage { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; align-items: start; }
+    .stage > div { min-width: 0; }
+    canvas { max-width: 100%; display: block; background: repeating-conic-gradient(#8884 0 25%, transparent 0 50%) 0 0 / 16px 16px; }
+    #source { cursor: crosshair; }
+    #status { min-height: 1.4em; font-variant-numeric: tabular-nums; }
+    @media (max-width: 700px) { .stage { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+  <h1>content-aware-resize</h1>
+  <p>Seam carving in a Web Worker: drag the sliders for a live preview (carved on a 1 MP proxy), then
+    Apply carves at up to 4 MP. Drag a rectangle on the original to protect or remove it.</p>
+
+  <div class="controls">
+    <label>Image <input type="file" id="file" accept="image/*"></label>
+    <label>Width <input type="range" id="fw" min="50" max="150" value="70"> <span id="fwv">70 %</span></label>
+    <label>Height <input type="range" id="fh" min="50" max="150" value="100"> <span id="fhv">100 %</span></label>
+    <label>Selection
+      <select id="mode">
+        <option value="">ignore</option>
+        <option value="protect">protect</option>
+        <option value="remove">remove</option>
+      </select>
+    </label>
+    <label><input type="checkbox" id="keep"> keep size (remove)</label>
+    <button id="apply">Apply</button>
+    <a id="download" hidden download="resized.png">Download</a>
+  </div>
+  <div id="status"></div>
+
+  <div class="stage">
+    <div><h3>Original</h3><canvas id="source"></canvas></div>
+    <div><h3>Result</h3><canvas id="result"></canvas></div>
+  </div>
+
+  <script type="module">
+    import { createSeamRunner, removalAxis, SeamCancelledError } from '../../src/index.js'
+
+    const $ = (id) => document.getElementById(id)
+    const source = $('source'), result = $('result')
+    const sctx = source.getContext('2d', { willReadFrequently: true })
+    const runner = createSeamRunner()
+    let image = null        // ImageData of the original
+    let rect = null         // selection {x, y, w, h} in image pixels
+    let busy = false
+
+    /** A sky, a sun and three trees, so the page works without a file. */
+    function drawScene(w, h) {
+      source.width = w; source.height = h
+      const g = sctx.createLinearGradient(0, 0, 0, h * 0.65)
+      g.addColorStop(0, '#4f8fe6'); g.addColorStop(1, '#bcd6f2')
+      sctx.fillStyle = g; sctx.fillRect(0, 0, w, h * 0.65)
+      sctx.fillStyle = '#477a3c'; sctx.fillRect(0, h * 0.65, w, h * 0.35)
+      sctx.fillStyle = '#ffd95a'; sctx.beginPath(); sctx.arc(w * 0.75, h * 0.2, h * 0.08, 0, 7); sctx.fill()
+      for (const f of [0.18, 0.5, 0.8]) {
+        sctx.fillStyle = '#5a3c1e'; sctx.fillRect(w * f - w * 0.012, h * 0.45, w * 0.024, h * 0.25)
+        sctx.fillStyle = '#1e6428'; sctx.beginPath(); sctx.arc(w * f, h * 0.42, h * 0.09, 0, 7); sctx.fill()
+      }
+    }
+
+    function loadImageData() {
+      image = sctx.getImageData(0, 0, source.width, source.height)
+      rect = null
+      runner.open({ getPixels: () => new ImageData(new Uint8ClampedArray(image.data), image.width, image.height) })
+      runner.configure({ region: null, mode: null })
+      redrawSource()
+      preview()
+    }
+
+    function redrawSource() {
+      sctx.putImageData(image, 0, 0)
+      if (!rect) return
+      sctx.save()
+      sctx.strokeStyle = $('mode').value === 'remove' ? '#ff3b30' : '#34c759'
+      sctx.lineWidth = Math.max(2, image.width / 300)
+      sctx.setLineDash([8, 6])
+      sctx.strokeRect(rect.x, rect.y, rect.w, rect.h)
+      sctx.restore()
+    }
+
+    function plan() {
+      const mode = $('mode').value
+      if (mode === 'remove' && rect) {
+        return { mode: 'remove', axis: removalAxis(rect, image.width, image.height).axis, keepSize: $('keep').checked }
+      }
+      return { mode: 'resize', fw: $('fw').value / 100, fh: $('fh').value / 100 }
+    }
+
+    function show({ data, width, height }) {
+      result.width = width; result.height = height
+      result.getContext('2d').putImageData(new ImageData(data, width, height), 0, 0)
+      $('status').textContent = `${image.width} × ${image.height} → ${width} × ${height}`
+    }
+
+    const explain = (e) => (e.message === 'too-large' ? 'That needs more than a 50 % change along one axis.' : e.message)
+
+    async function preview() {
+      if (!image || busy) return
+      try {
+        const out = await runner.preview(plan(), (f) => { $('status').textContent = `Carving… ${Math.round(f * 100)} %` })
+        if (out) show(out) // null = superseded by a newer preview
+      } catch (e) {
+        $('status').textContent = explain(e)
+      }
+    }
+
+    $('apply').onclick = async () => {
+      if (!image || busy) return
+      busy = true
+      $('apply').disabled = true
+      const t0 = performance.now()
+      try {
+        const { working } = await runner.apply(plan(), {}, (f) => { $('status').textContent = `Applying… ${Math.round(f * 100)} %` })
+        show(working)
+        $('status').textContent += ` (applied in ${Math.round(performance.now() - t0)} ms)`
+        const a = $('download')
+        a.href = result.toDataURL('image/png')
+        a.hidden = false
+      } catch (e) {
+        if (!(e instanceof SeamCancelledError)) $('status').textContent = explain(e)
+      } finally {
+        busy = false
+        $('apply').disabled = false
+      }
+    }
+
+    for (const id of ['fw', 'fh']) {
+      $(id).oninput = () => { $(`${id}v`).textContent = `${$(id).value} %`; preview() }
+    }
+    $('keep').onchange = preview
+    $('mode').onchange = () => {
+      runner.configure({ region: rect, mode: rect ? ($('mode').value || null) : null })
+      redrawSource()
+      preview()
+    }
+
+    // Drag a rectangle on the original.
+    let start = null
+    const toImage = (e) => {
+      const r = source.getBoundingClientRect()
+      return { x: ((e.clientX - r.left) * image.width) / r.width, y: ((e.clientY - r.top) * image.height) / r.height }
+    }
+    source.onpointerdown = (e) => { if (image) { start = toImage(e); source.setPointerCapture(e.pointerId) } }
+    source.onpointermove = (e) => {
+      if (!start) return
+      const p = toImage(e)
+      rect = {
+        x: Math.round(Math.min(start.x, p.x)), y: Math.round(Math.min(start.y, p.y)),
+        w: Math.round(Math.abs(p.x - start.x)), h: Math.round(Math.abs(p.y - start.y)),
+      }
+      redrawSource()
+    }
+    source.onpointerup = () => {
+      start = null
+      if (rect && (rect.w < 2 || rect.h < 2)) rect = null
+      if (rect && !$('mode').value) $('mode').value = 'protect'
+      runner.configure({ region: rect, mode: rect ? ($('mode').value || null) : null })
+      redrawSource()
+      preview()
+    }
+
+    $('file').onchange = async () => {
+      const file = $('file').files[0]
+      if (!file) return
+      const bitmap = await createImageBitmap(file)
+      source.width = bitmap.width; source.height = bitmap.height
+      sctx.drawImage(bitmap, 0, 0)
+      bitmap.close()
+      loadImageData()
+    }
+
+    drawScene(960, 540)
+    loadImageData()
+  </script>
+</body>
+</html>

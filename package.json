@@ -1,0 +1,77 @@
+{
+  "name": "content-aware-resize",
+  "version": "0.1.0",
+  "description": "Content-aware image resizing (seam carving) for JavaScript: forward energy, object removal, protect masks, a Web Worker runner and a DOM-free engine for the browser and Node.",
+  "type": "module",
+  "main": "./src/index.js",
+  "module": "./src/index.js",
+  "exports": {
+    ".": "./src/index.js",
+    "./worker": "./src/seamWorker.js",
+    "./carver": "./src/seamCarver.js",
+    "./pipeline": "./src/seamPipeline.js",
+    "./engine": "./src/seamEngine.js",
+    "./runner": "./src/seamRunner.js",
+    "./sizing": "./src/seamSizing.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "src/**/*.js",
+    "!src/**/*.test.js",
+    "LICENSE",
+    "NOTICE",
+    "README.md"
+  ],
+  "sideEffects": [
+    "./src/seamWorker.js"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "bench": "node bench/bench.mjs",
+    "example:node": "node examples/node/resize.mjs"
+  },
+  "keywords": [
+    "seam-carving",
+    "seam carving",
+    "content-aware-resize",
+    "content-aware-scale",
+    "content-aware-fill",
+    "liquid-rescale",
+    "image-retargeting",
+    "retargeting",
+    "image-resize",
+    "image-resizing",
+    "resize",
+    "object-removal",
+    "forward-energy",
+    "dynamic-programming",
+    "image-processing",
+    "computer-vision",
+    "imagedata",
+    "canvas",
+    "web-worker",
+    "browser",
+    "node"
+  ],
+  "license": "Apache-2.0",
+  "author": {
+    "name": "Omer Paz",
+    "url": "https://github.com/omerpaz95"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/omerpaz95/content-aware-resize.git"
+  },
+  "bugs": {
+    "url": "https://github.com/omerpaz95/content-aware-resize/issues"
+  },
+  "homepage": "https://github.com/omerpaz95/content-aware-resize#readme",
+  "devDependencies": {
+    "pngjs": "^7.0.0",
+    "vitest": "^4.0.18"
+  }
+}
