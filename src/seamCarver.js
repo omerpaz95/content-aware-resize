@@ -36,10 +36,18 @@ export const MASK_PROTECT = 1
 export const MASK_REMOVE = 2
 
 /**
- * Bias per mask value (MASK_NONE, MASK_PROTECT, MASK_REMOVE): large enough
- * that no energy sum can outweigh it (a masked DP runs in Float64).
+ * Bias per mask value (MASK_NONE, MASK_PROTECT, MASK_REMOVE) for a carver
+ * whose seams are `height` pixels long. One Remove pixel outweighs any
+ * energy sum along a seam (every cost is ≤ 510 per pixel), and one Protect
+ * pixel outweighs Remove pixels on every row, so a seam never crosses a
+ * protected pixel to collect more of the object. The DP runs in Float64,
+ * where these sums are exact for seams up to ~20 000 pixels long (beyond
+ * that, only seams that cross many protected pixels lose precision).
  */
-const BIAS_TABLE = new Float64Array([0, 1e8, -1e8])
+function biasTable(height) {
+  const remove = 1024 * height
+  return new Float64Array([0, remove * (height + 1), -remove])
+}
 
 /** A canvas `{ data: Uint8ClampedArray, width, height }` as packed pixels (a view — no copy). */
 export function packImage({ data, width, height }) {
@@ -237,7 +245,7 @@ function forwardAt(lum, cu, cl, cr, W, cw, x, y) {
  *     them (a pure function of lum and cw, so they are the from-scratch
  *     values by construction);
  *   - no mask plane without a mask, and M in Int32 then (every cost is an
- *     integer ≤ 510, so M ≤ 510·H is exact); the ±1e8 mask biases need Float64;
+ *     integer ≤ 510, so M ≤ 510·H is exact); the mask biases need Float64;
  *   - a branchless integer min in the unmasked DP (which side wins is
  *     data-dependent, so compare-and-branch mispredicts) and `Math.abs`,
  *     not a ternary, for the same reason.
@@ -268,11 +276,12 @@ export function createSeamCarver(img, { mask = null, forward = true, maxSeams } 
   const src = W <= 65536 ? new Uint16Array(N) : new Int32Array(N)
   for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) src[y * W + x] = x
   const msk = mask ? new Uint8Array(mask) : null
+  const BIAS_TABLE = biasTable(H)
   let removeLeft = 0
   if (msk) for (let i = 0; i < N; i++) if (msk[i] === MASK_REMOVE) removeLeft++
   let goneAt = removeLeft === 0 ? 0 : -1
 
-  // Exact integer arithmetic either way: Int32 holds 510·H; the ±1e8 biases need Float64.
+  // Exact integer arithmetic either way: Int32 holds 510·H; the mask biases (`biasTable`) need Float64.
   const M = msk ? new Float64Array(N) : new Int32Array(N)
   const seam = new Int32Array(H)
   const paths = new Int32Array(Math.max(1, limit * H))
@@ -448,7 +457,8 @@ export function createSeamCarver(img, { mask = null, forward = true, maxSeams } 
  *
  * @param {{data: Uint32Array, width: number, height: number}} target
  * @param {{paths: Int32Array, count: number, width: number, height: number}} seams
- * @param {number} newWidth
+ * @param {number} newWidth - 0 to 2 × the target's width (each column is
+ *   duplicated at most once); anything else throws a RangeError
  * @param {object} [opts]
  * @param {Array<Int32Array|Uint8Array|Uint32Array>} [opts.carry] - per-pixel planes of
  *   the target to carry through the same edit (an inserted pixel copies its
@@ -466,6 +476,10 @@ export function applySeams(target, seams, newWidth, { carry = [], marks = false,
   const Wt = target.width, Ht = target.height
   const K = Math.abs(newWidth - Wt)
   const enlarge = newWidth > Wt
+  // Each column is duplicated at most once (and a shrink can't go below 0).
+  if (K > Wt || !(newWidth >= 0)) {
+    throw new RangeError(`content-aware-resize: cannot make a ${Wt}-wide image ${newWidth} wide (0 to ${2 * Wt})`)
+  }
   const outW = newWidth
   const out = new Uint32Array(outW * Ht)
   const carried = carry.map((plane) => new plane.constructor(outW * Ht))

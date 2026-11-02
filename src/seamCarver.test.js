@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { describe, it, expect } from 'vitest'
+import { Worker } from 'node:worker_threads'
 import {
   MASK_PROTECT, MASK_REMOVE,
   intensity, transpose, transposeImage, blendPixels,
@@ -294,5 +295,61 @@ describe('applySeams at another resolution', () => {
     carver.advance(3)
     const { image: out, carried } = applySeams(img, carver.seams(), 9, { carry: [index] })
     for (let i = 0; i < out.data.length; i++) expect(out.data[i]).toBe(img.data[carried[0][i]])
+  })
+})
+
+/**
+ * Runs `body` (the source of a function taking the carver module) in a worker
+ * thread, so a call that never returns fails the test after `ms` instead of
+ * hanging the test runner. Resolves with what the function returned, or
+ * `{ threw: name }`, or 'timeout'.
+ */
+function inWorker(body, ms = 2000) {
+  return new Promise((resolve) => {
+    const url = new URL('./seamCarver.js', import.meta.url).href
+    const code = `
+      const { parentPort, workerData } = require('node:worker_threads')
+      import(workerData.url).then((m) => {
+        try { parentPort.postMessage((${body})(m)) } catch (e) { parentPort.postMessage({ threw: e.name }) }
+      })`
+    const worker = new Worker(code, { eval: true, workerData: { url } })
+    const timer = setTimeout(() => { worker.terminate(); resolve('timeout') }, ms)
+    worker.once('message', (msg) => { clearTimeout(timer); worker.terminate(); resolve(msg) })
+  })
+}
+
+describe('enlarging past 2× the width', () => {
+  // Enlarging inserts at most one pixel per column, so newWidth > 2 × width
+  // cannot be met; the fallback used to search for a free column forever.
+  it('carve, insertSeams and applySeams throw a RangeError instead of hanging', async () => {
+    const make = `(w, h) => ({ data: new Uint32Array(w * h).map((_, i) => (0xff000000 | (i * 2654435761 % 256)) >>> 0), width: w, height: h })`
+    expect(await inWorker(`(m) => { const img = (${make})(10, 4); return m.carve({ image: img, targetW: 25 }).image.width }`)).toEqual({ threw: 'RangeError' })
+    expect(await inWorker(`(m) => { const img = (${make})(4, 2); return m.insertSeams(img, [0, 1, 2, 3, 0].map(() => Int32Array.of(0, 0))).width }`)).toEqual({ threw: 'RangeError' })
+    expect(await inWorker(`(m) => {
+      const img = (${make})(10, 4)
+      const c = m.createSeamCarver(img, { maxSeams: 9 }); c.advance(9)
+      return m.applySeams(img, c.seams(), 25).image.width
+    }`)).toEqual({ threw: 'RangeError' })
+    // Exactly 2× still works: every column is duplicated once.
+    expect(await inWorker(`(m) => m.carve({ image: (${make})(10, 4), targetW: 20 }).image.width`)).toBe(20)
+  })
+})
+
+describe('mixed Protect / Remove masks', () => {
+  it('a seam does not cut through a protected pixel to collect more of the object', () => {
+    // The object (Remove) is column 20 on every row but row 20; a protected
+    // rail crosses row 20 at columns 2..37. Going round the rail through
+    // columns 0–1 or 38–39 costs about 16 Remove pixels, which must not buy
+    // a path through the rail.
+    const W = 40, H = 40
+    const img = image(W, H, (x, y) => grey(((x * 7 + y * 3) % 50) + 20))
+    const mask = new Uint8Array(W * H)
+    for (let y = 0; y < H; y++) if (y !== 20) mask[y * W + 20] = MASK_REMOVE
+    mask.fill(MASK_PROTECT, 20 * W + 2, 20 * W + 38)
+    const carver = createSeamCarver(img, { mask })
+    carver.advance(1)
+    const { paths } = carver.seams()
+    expect(mask[20 * W + paths[20]]).not.toBe(MASK_PROTECT)
+    expect(carver.removeLeft).toBeLessThan(H - 1) // it still took some of the object
   })
 })

@@ -21,7 +21,7 @@ The plain resize squeezes the trees and turns the sun into an ellipse; seam carv
 - **Shrink and enlarge** along either axis, up to ±50 % per call. Enlarging inserts *k distinct* seams, never one seam *k* times.
 - **Fast incremental carver**: after each seam only the part of the dynamic-programming table that can have changed is recomputed — and the result is **bit-identical** to a full recomputation (the tests check it seam for seam). About 0.3 ms per seam on a 1-megapixel image in Node.
 - **Carve once, apply at any resolution**: seams are recorded in the image's *original* columns, so one carve drives shrinking, enlarging, and projection onto the same picture at another resolution (carve a 1 MP proxy, apply to a 24 MP original).
-- **Protect and remove masks**: protected pixels are never carved; removal masks attract seams until the object is gone — optionally growing the image back to its original size (*object removal*).
+- **Protect and remove masks**: seams go around protected pixels whenever they can; removal masks attract seams until the object is gone — optionally growing the image back to its original size (*object removal*).
 - **Aspect-ratio presets** that land on the exact pixel ratio (3000 × 2000 → 1:1 is 2000 × 2000, not 2001 × 2000).
 - **Off the main thread**: a DOM-free message engine, a Web Worker shell, and a runner with live previews, cancellation, carve-ahead while idle, and an automatic in-process fallback when workers are unavailable.
 - **Alpha-aware**: transparent areas are cheap to carve and blending never darkens edges.
@@ -134,7 +134,7 @@ Resolves with an `ImageData` where that constructor exists (browsers, workers) a
 
 #### `removeObject(image, mask, options?) → Promise<ImageData>`
 
-Carves seams through the `MASK_REMOVE` pixels of `mask` until none are left. Options: `axis` (`'x'` = vertical seams, the image gets narrower; `'y'` = horizontal seams, shorter; default: across the object's shorter side, which needs fewer seams), `keepSize` (insert as many seams again afterwards, restoring the original size), plus `maxCarvePixels`, `onProgress` and `signal` as above. `MASK_PROTECT` pixels in the same mask are respected. Rejects with `code: 'too-large'` when the object is more than half the image along the chosen axis.
+Carves seams through the `MASK_REMOVE` pixels of `mask` until none are left. Options: `axis` (`'x'` = vertical seams, the image gets narrower; `'y'` = horizontal seams, shorter; default: across the object's shorter side, which needs fewer seams), `keepSize` (insert as many seams again afterwards, restoring the original size), plus `maxCarvePixels`, `onProgress` and `signal` as above. `MASK_PROTECT` pixels in the same mask take precedence: a seam goes around them whenever it can, even when crossing one would reach more of the object. Rejects with `code: 'too-large'` when the object is more than half the image along the chosen axis.
 
 #### `regionMask(region, mode, fromW, fromH, width, height) → Uint8Array | null`
 
@@ -235,7 +235,7 @@ An incremental vertical-seam carver over a private copy of the image's intensiti
 
 #### `applySeams(target, seams, newWidth, { carry?, marks?, mask? }) → { image, carried, marks }`
 
-Builds the result from recorded seams: drops the first `|newWidth − width|` seams to shrink, duplicates them to enlarge, or — when `target` has another size than the carver's image — projects them as bands. `carry` lists extra per-pixel planes edited the same way (e.g. a mask), `marks: true` returns which target pixels were taken, `mask` steers a projection around protected pixels.
+Builds the result from recorded seams: drops the first `|newWidth − width|` seams to shrink, duplicates them to enlarge, or — when `target` has another size than the carver's image — projects them as bands. `carry` lists extra per-pixel planes edited the same way (e.g. a mask), `marks: true` returns which target pixels were taken, `mask` steers a projection around protected pixels. `newWidth` runs from 0 to twice the target's width (enlarging duplicates each column at most once); anything else throws a `RangeError`, as do `carve` and `insertSeams` asked for more.
 
 ```js
 import { createSeamCarver, applySeams, packImage } from 'content-aware-resize'
@@ -310,7 +310,7 @@ Values are compared exactly, so the propagation stops precisely where nothing ch
 Profiling showed the time split between the per-row pixel shift (~50 %) and the DP update (~40 %), and that ~98 % of the cells in the DP front really do change — so narrowing the front further cannot help. The remaining speed came from moving fewer bytes and avoiding branch mispredictions:
 
 - **No cost planes.** Forward costs are recomputed from the intensities where the DP reads them; they are a pure function of the intensities, so they equal the from-scratch values by construction.
-- **Integer DP.** Intensities are rounded to bytes, every cost is an integer ≤ 510, so `M ≤ 510 · height` fits an `Int32Array` exactly. Only a masked carve needs a `Float64Array` (for the ±10⁸ mask biases).
+- **Integer DP.** Intensities are rounded to bytes, every cost is an integer ≤ 510, so `M ≤ 510 · height` fits an `Int32Array` exactly. Only a masked carve needs a `Float64Array` (for the mask biases).
 - **Branchless minimum.** Which neighbour wins is data-dependent, so compare-and-branch mispredicts; the unmasked DP uses `d & (d >> 31)` on the integer difference and `Math.abs` instead of a ternary.
 - **Shift the shorter side.** Each row's live pixels sit at an offset `rb[y]` inside a fixed-width slot; removing a pixel shifts whichever side of it is shorter (`copyWithin`), halving the bytes moved on average.
 
@@ -329,7 +329,7 @@ Height changes run the same code on the transpose (a 64 × 64-tiled transpose, s
 
 ### Masks: protect and remove
 
-A mask adds a bias to every DP cell: **+10⁸** for protected pixels (seams go around them while any alternative exists), **−10⁸** for pixels to remove (seams go through them first). No sum of real costs can outweigh either. Object removal carves until no `MASK_REMOVE` pixel is left — the carver counts them down and records the seam count at which the last one went — and *keep size* then inserts as many seams again, carved on the result with the removal mask cleared.
+A mask adds a bias to every DP cell: **−1024 · height** for pixels to remove (seams go through them first) and **+1024 · height · (height + 1)** for protected pixels (seams go around them while any alternative exists). One removal pixel outweighs any sum of real costs along a seam, and one protected pixel outweighs removal pixels on every row, so a seam never cuts through a protected pixel to collect more of the object. Object removal carves until no `MASK_REMOVE` pixel is left — the carver counts them down and records the seam count at which the last one went — and *keep size* then inserts as many seams again, carved on the result with the removal mask cleared.
 
 Projection needs one more step. A band projected from a proxy can straddle a mask edge, so the projection gets the selection's mask **at the target's own size**: each row takes its `MASK_REMOVE` pixels first, and bands steer to the nearest unprotected column. Without this, an object removed via a 1.5–3× smaller proxy left 31–415 of its pixels behind and a protected region lost up to 1,828 pixels in the test images; with it, both are exact (and pinned by tests).
 
