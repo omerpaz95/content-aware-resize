@@ -292,9 +292,13 @@ export function fitPixels(width, height, maxPixels) {
  * A selection as a MASK_* plane at `width × height`. `region` is given in
  * `fromW × fromH` pixels as `{x, y, w, h, mask?}`, where `mask` is an
  * optional coverage image `{data, width, height}` (0–255 per pixel) stretched
- * over the rect — a free-form selection. A pixel is in the selection where
- * its coverage (nearest sample) reaches `MASK_THRESHOLD` (half), so a
- * feathered edge counts up to its midpoint. `mode` is 'protect' or 'remove'.
+ * over the rect — a free-form selection. At the same size or larger, a pixel
+ * is in the selection where the coverage at its centre reaches
+ * `MASK_THRESHOLD` (half), so a feathered edge counts up to its midpoint.
+ * Along an axis it scales DOWN, a pixel is in the selection where any
+ * coverage in its footprint reaches the threshold, so a thin selection never
+ * vanishes from a proxy (and a proxy carve removes at least as much as the
+ * full-size projection needs). `mode` is 'protect' or 'remove'.
  * Null without a region or a mode, or when the region covers no pixel.
  *
  * Because it rasterises at any size, the same selection can be handed to a
@@ -313,17 +317,46 @@ export function regionMask(region, mode, fromW, fromH, width, height) {
     for (let y = y0; y < y1; y++) out.fill(value, y * width + x0, y * width + x1)
     return out
   }
-  // Target pixel centre → `fromW × fromH` px → the coverage image's pixel.
-  const cx = new Int32Array(x1 - x0)
-  for (let X = x0; X < x1; X++) {
-    cx[X - x0] = Math.min(cov.width - 1, Math.max(0, Math.floor(((X + 0.5) / sx - region.x) * (cov.width / region.w))))
+  /**
+   * Target pixel i → the coverage pixels [lo[i], hi[i]) it reads along one
+   * axis: the one under its centre, or (scaling down) all under its footprint.
+   */
+  const spans = (i0, i1, s, origin, extent, n) => {
+    const lo = new Int32Array(i1 - i0), hi = new Int32Array(i1 - i0)
+    const k = n / extent // coverage pixels per `from` pixel
+    const clamp = (c) => Math.min(n - 1, Math.max(0, c))
+    for (let i = i0; i < i1; i++) {
+      if (s >= 1) {
+        lo[i - i0] = clamp(Math.floor(((i + 0.5) / s - origin) * k))
+        hi[i - i0] = lo[i - i0] + 1
+      } else {
+        lo[i - i0] = clamp(Math.floor((i / s - origin) * k))
+        hi[i - i0] = Math.max(lo[i - i0] + 1, Math.min(n, Math.ceil(((i + 1) / s - origin) * k)))
+      }
+    }
+    return { lo, hi }
   }
+  const cols = spans(x0, x1, sx, region.x, region.w, cov.width)
+  const rows = spans(y0, y1, sy, region.y, region.h, cov.height)
+  // Per target row: which coverage columns are selected in any of its coverage
+  // rows, as prefix sums (reused while consecutive rows read the same ones).
+  const hits = new Int32Array(cov.width + 1)
   let any = false
+  let pr0 = -1, pr1 = -1
   for (let Y = y0; Y < y1; Y++) {
-    const my = Math.min(cov.height - 1, Math.max(0, Math.floor(((Y + 0.5) / sy - region.y) * (cov.height / region.h))))
-    const row = my * cov.width, o = Y * width
+    const r0 = rows.lo[Y - y0], r1 = rows.hi[Y - y0]
+    if (r0 !== pr0 || r1 !== pr1) {
+      pr0 = r0; pr1 = r1
+      for (let c = 0; c < cov.width; c++) {
+        let hit = 0
+        for (let r = r0; r < r1 && !hit; r++) if (cov.data[r * cov.width + c] >= MASK_THRESHOLD) hit = 1
+        hits[c + 1] = hits[c] + hit
+      }
+    }
+    if (hits[cov.width] === 0) continue
+    const o = Y * width
     for (let X = x0; X < x1; X++) {
-      if (cov.data[row + cx[X - x0]] >= MASK_THRESHOLD) { out[o + X] = value; any = true }
+      if (hits[cols.hi[X - x0]] > hits[cols.lo[X - x0]]) { out[o + X] = value; any = true }
     }
   }
   return any ? out : null

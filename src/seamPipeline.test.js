@@ -189,6 +189,34 @@ describe('helpers', () => {
     expect(regionMask({ x: 0, y: 0, w: 2, h: 1, mask: { data: Uint8ClampedArray.of(10, 100), width: 2, height: 1 } }, 'protect', 4, 4, 4, 4)).toBeNull()
   })
 
+  it('regionMask keeps a thin free-form selection when it scales it down (any covered pixel counts)', () => {
+    // A 1-px column of a 20-wide free-form region at x = 91 of a 400 × 400 image,
+    // at an even and an odd column: halved, both must still be selected.
+    for (const col of [100, 101]) {
+      const cov = { data: new Uint8Array(20 * 400), width: 20, height: 400 }
+      for (let y = 0; y < 400; y++) cov.data[y * 20 + (col - 91)] = 255
+      const m = regionMask({ x: 91, y: 0, w: 20, h: 400, mask: cov }, 'remove', 400, 400, 200, 200)
+      expect(m).not.toBeNull()
+      for (let y = 0; y < 200; y++) expect(m[y * 200 + (col >> 1)]).toBe(2)
+      expect(m.reduce((n, v) => n + (v ? 1 : 0), 0)).toBe(200) // nothing beyond its footprint
+    }
+    // The same along the other axis, and for a protected selection.
+    const row = { data: new Uint8Array(400 * 20), width: 400, height: 20 }
+    row.data.fill(255, 4 * 400, 5 * 400)
+    const p = regionMask({ x: 0, y: 50, w: 400, h: 20, mask: row }, 'protect', 400, 400, 100, 100)
+    expect(p.reduce((n, v) => n + (v === 1 ? 1 : 0), 0)).toBe(100)
+  })
+
+  it('regionMask at the same size or larger still counts a pixel from its own (centre) coverage', () => {
+    // Coverage at twice the working resolution: working px 3 spans coverage
+    // px 0 (full) and 1 (none); its centre samples px 1, so it is not selected.
+    const cov = { data: Uint8ClampedArray.of(255, 0, 0, 0), width: 4, height: 1 }
+    const same = regionMask({ x: 3, y: 0, w: 2, h: 1, mask: cov }, 'remove', 8, 1, 8, 1)
+    expect(same).toBeNull()
+    const big = regionMask({ x: 3, y: 0, w: 2, h: 1, mask: cov }, 'remove', 8, 1, 16, 1)
+    expect(Array.from(big.subarray(6, 10))).toEqual([2, 0, 0, 0])
+  })
+
   it('regionMask scales a working-px rect to the target and clips it', () => {
     const mask = regionMask({ x: 10, y: 0, w: 20, h: 10 }, 'protect', 40, 20, 20, 10)
     const set = []

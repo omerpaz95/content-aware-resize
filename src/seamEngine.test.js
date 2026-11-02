@@ -177,3 +177,30 @@ describe('seamEngine: overlapping Applies', () => {
     expect(order).toEqual(['applied:1', 'applied:2'])
   })
 })
+
+describe('seamEngine: removing a free-form selection through the proxy', () => {
+  it('removes a 1-px object completely, whichever proxy column it falls in', async () => {
+    for (const col of [100, 101]) {
+      const W = 400, H = 400
+      const data = new Uint8ClampedArray(W * H * 4)
+      for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+        const v = x === col ? 240 : 110 + Math.round(30 * Math.sin(x / 9) + 20 * Math.cos(y / 7))
+        data.set([v, v, v, 255], (y * W + x) * 4)
+      }
+      const cov = { data: new Uint8Array(20 * H), width: 20, height: H }
+      for (let y = 0; y < H; y++) cov.data[y * 20 + (col - 91)] = 255
+      const { e, final } = bare(0, 0, { buffer: data.buffer, width: W, height: H, proxyMax: 40_000, carveMax: 40_000 })
+      e.handle({ type: 'config', region: { x: 91, y: 0, w: 20, h: H, mask: cov }, mode: 'remove' })
+      e.handle({ type: 'preview', seq: 1, plan: { mode: 'remove', axis: 'x', keepSize: false } })
+      for (let i = 0; i < 100 && !final().length; i++) await idleFor(20)
+      const [reply] = final()
+      expect(reply.type).toBe('preview')
+      expect(reply.width).toBeLessThan(W)
+      const out = new Uint8Array(reply.buffer)
+      let left = 0
+      for (let i = 0; i < out.length; i += 4) if (out[i] === 240) left++
+      expect(left).toBe(0)
+    }
+  })
+})
+
