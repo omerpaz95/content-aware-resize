@@ -22,7 +22,8 @@
  * enlarge = duplicate them), so after the first render a slider drag only
  * re-projects.
  * A second stage (height after width, or the re-growth after a removal)
- * depends on the first stage's output size and is cached by it.
+ * depends on the first stage's output size; only the carver for the most
+ * recent one is kept.
  */
 import {
   MASK_NONE, MASK_PROTECT, MASK_REMOVE,
@@ -82,6 +83,13 @@ export function createPipeline({ image, mask = null, forward = true }) {
   const carverFor = (key, input, axis, inputMask, maxSeams = null) => {
     let entry = carvers.get(key)
     if (!entry) {
+      // A later stage's input depends on the earlier stage's output size, so
+      // a slider would leave one carver (~13 bytes per pixel) behind per
+      // width it visits: keep only the newest per earlier stage.
+      const parent = key.slice(0, key.lastIndexOf('|'))
+      if (parent !== 'base') {
+        for (const k of carvers.keys()) if (k.slice(0, k.lastIndexOf('|')) === parent) carvers.delete(k)
+      }
       const img = axis === 'y' ? transposeImage(input) : input
       const msk = inputMask ? (axis === 'y' ? transpose(inputMask, input.width, input.height) : inputMask) : null
       entry = {

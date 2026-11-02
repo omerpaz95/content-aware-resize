@@ -1,9 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
-import { describe, it, expect } from 'vitest'
-import { carve } from './seamCarver.js'
+import { describe, it, expect, vi } from 'vitest'
+import { carve, createSeamCarver } from './seamCarver.js'
 import {
   MAX_CHANGE, planStages, createPipeline, projectStages, downsample, fitPixels, regionMask,
 } from './seamPipeline.js'
+
+// The real carver, counted: lets a test see which carvers the pipeline builds.
+vi.mock('./seamCarver.js', async (importOriginal) => {
+  const mod = await importOriginal()
+  return { ...mod, createSeamCarver: vi.fn(mod.createSeamCarver) }
+})
 
 const grey = (v) => ((255 << 24) | (v << 16) | (v << 8) | v) >>> 0
 
@@ -191,5 +197,24 @@ describe('helpers', () => {
     expect(set.length).toBe(10 * 5)
     expect(regionMask(null, 'protect', 1, 1, 1, 1)).toBeNull()
     expect(regionMask({ x: 50, y: 50, w: 5, h: 5 }, 'remove', 40, 20, 40, 20)).toBeNull()
+  })
+})
+
+describe('createPipeline carver cache', () => {
+  it('keeps one second-stage carver, not one per width a slider visits', async () => {
+    const pipeline = createPipeline({ image: noiseImage(60, 40, 3) })
+    const at = (fw) => pipeline.prepare({ mode: 'resize', fw, fh: 0.8 })
+    await at(0.9) // builds the width carver and a height carver for 54-wide input
+    await at(0.8) // a height carver for 48-wide input
+    createSeamCarver.mockClear()
+    // Back to 0.9: with every height carver kept, nothing would be built again.
+    await at(0.9)
+    expect(createSeamCarver).toHaveBeenCalledTimes(1)
+    // First-stage carvers (one per axis) are all kept: a slider drag only re-projects.
+    await pipeline.prepare({ mode: 'resize', fw: 1, fh: 0.7 })
+    createSeamCarver.mockClear()
+    await pipeline.prepare({ mode: 'resize', fw: 0.7, fh: 1 })
+    await pipeline.prepare({ mode: 'resize', fw: 1, fh: 0.6 })
+    expect(createSeamCarver).not.toHaveBeenCalled()
   })
 })
