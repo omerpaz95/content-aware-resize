@@ -74,7 +74,17 @@ describe('seamEngine ending an Apply', () => {
     await idleFor(50) // carved; now waiting for the original that never comes
     e.handle({ type: 'drop' })
     const reply = await Promise.race([e.until('applied'), e.until('error'), idleFor(500).then(() => null)])
-    expect(reply).not.toBeNull()
+    expect(reply).toMatchObject({ type: 'error', seq: 1, message: 'cancelled' })
+  })
+
+  it('a cancel while Apply waits for its original replies "cancelled", not a result without the original', async () => {
+    const e = engine('none')
+    e.handle({ type: 'apply', seq: 1, plan, withOriginal: true })
+    await idleFor(50)
+    e.handle({ type: 'cancel' })
+    await idleFor(50)
+    const replies = e.replies.filter((r) => r.type !== 'progress')
+    expect(replies).toEqual([{ type: 'error', seq: 1, message: 'cancelled' }])
   })
 
   it('a new session stops a running Apply', async () => {
@@ -84,5 +94,86 @@ describe('seamEngine ending an Apply', () => {
     const reply = await Promise.race([e.until('applied'), e.until('error'), idleFor(500).then(() => null)])
     // Either it was stopped ("cancelled") or it finished for the old session, whose seq nobody waits on any more.
     expect(reply === null || reply.type === 'error' || reply.type === 'applied').toBe(true)
+  })
+})
+
+/** A bare engine on `width × height` pixels, collecting replies. */
+function bare(width, height, session = {}) {
+  const replies = []
+  const e = createSeamEngine((msg) => { replies.push(msg); e.onReply?.(msg) })
+  e.handle({ type: 'session', ...pixels(width, height), proxyMax: 2400, carveMax: 6000, idle: 'none', ...session })
+  return { e, replies, final: () => replies.filter((r) => r.type !== 'progress') }
+}
+
+describe('seamEngine: a new config or session mid-request', () => {
+  const plan = { mode: 'resize', fw: 0.7, fh: 1 }
+  const protect = { type: 'config', region: { x: 40, y: 10, w: 20, h: 60 }, mode: 'protect' }
+
+  it('a preview in flight when the config changes is dropped, not projected through the new mask', async () => {
+    const { e, final } = bare(120, 80)
+    e.handle({ type: 'preview', seq: 1, plan })
+    e.handle(protect)
+    await idleFor(100)
+    expect(final()).toEqual([])
+    // The next preview uses the new config, like one from a fresh engine.
+    e.handle({ type: 'preview', seq: 2, plan })
+    await idleFor(100)
+    const fresh = bare(120, 80)
+    fresh.e.handle(protect)
+    fresh.e.handle({ type: 'preview', seq: 2, plan })
+    await idleFor(100)
+    expect(final().map((r) => r.type)).toEqual(['preview'])
+    expect(bytes(final()[0].buffer)).toEqual(bytes(fresh.final()[0].buffer))
+  })
+
+  it('a preview in flight when the session is dropped does not crash into the missing image', async () => {
+    const { e, final } = bare(120, 80)
+    e.handle({ type: 'preview', seq: 1, plan })
+    e.handle({ type: 'drop' })
+    await idleFor(100)
+    expect(final()).toEqual([])
+  })
+
+  it('an Apply keeps the config it started with', async () => {
+    const results = []
+    for (const change of [false, true]) {
+      const { e, final } = bare(120, 80)
+      e.handle({ type: 'apply', seq: 1, plan, withOriginal: true })
+      if (change) e.handle(protect)
+      e.handle({ type: 'original', seq: 1, ...pixels(240, 160) })
+      await idleFor(200)
+      const [reply] = final()
+      expect(reply.type).toBe('applied')
+      results.push([bytes(reply.working.buffer), bytes(reply.original.buffer)])
+    }
+    expect(results[1]).toEqual(results[0])
+  })
+})
+
+describe('seamEngine: overlapping Applies', () => {
+  it('a cancel aimed at a running Apply is not undone by the next Apply', async () => {
+    const { e, final } = bare(600, 400, { proxyMax: 2400, carveMax: 240_000 })
+    e.handle({ type: 'apply', seq: 1, plan: { mode: 'resize', fw: 0.5, fh: 1 }, withOriginal: false })
+    e.handle({ type: 'cancel' })
+    e.handle({ type: 'apply', seq: 2, plan: { mode: 'resize', fw: 0.9, fh: 1 }, withOriginal: false })
+    await new Promise((resolve) => { e.onReply = (m) => { if (m.seq === 2 && m.type !== 'progress') resolve() } })
+    await idleFor(20)
+    const bySeq = Object.fromEntries(final().map((r) => [r.seq, r]))
+    expect(bySeq[1]).toMatchObject({ type: 'error', message: 'cancelled' })
+    expect(bySeq[2].type).toBe('applied')
+  })
+
+  it('the first Apply finishing does not let previews run while the second still carves', async () => {
+    // Big enough that Apply 2 needs several ~30 ms slices.
+    const { e, final } = bare(1200, 800, { proxyMax: 2400, carveMax: 960_000 })
+    e.onReply = (m) => {
+      // As soon as Apply 1 is done, ask for a preview: Apply 2 is still carving.
+      if (m.seq === 1 && m.type === 'applied') setTimeout(() => e.handle({ type: 'preview', seq: 3, plan: { mode: 'resize', fw: 0.8, fh: 1 } }), 0)
+    }
+    e.handle({ type: 'apply', seq: 1, plan: { mode: 'resize', fw: 0.97, fh: 1 }, withOriginal: false })
+    e.handle({ type: 'apply', seq: 2, plan: { mode: 'resize', fw: 0.5, fh: 1 }, withOriginal: false })
+    for (let i = 0; i < 200 && !final().some((r) => r.seq === 2); i++) await idleFor(20)
+    const order = final().map((r) => `${r.type}:${r.seq}`)
+    expect(order).toEqual(['applied:1', 'applied:2'])
   })
 })

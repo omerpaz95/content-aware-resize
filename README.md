@@ -151,9 +151,9 @@ Runs the engine in a module Web Worker when one can be created, and in-process o
 
 | Method | |
 | --- | --- |
-| `open({ getPixels, proxyMax?, carveMax?, idle? })` | Start a session. `getPixels()` returns RGBA pixels (its buffer is transferred, so return a copy if you still need it); it is called again whenever the session must be re-sent. Previews carve a proxy of ≤ `proxyMax` pixels (default `DEFAULT_PROXY_MAX_PIXELS` = 1 000 000), `apply` carves at ≤ `carveMax` (default `DEFAULT_CARVE_MAX_PIXELS` = 4 000 000). `idle: false` disables carving ahead. |
+| `open({ getPixels, proxyMax?, carveMax?, idle? })` | Start a session. `getPixels()` returns RGBA pixels (its buffer is transferred — a copy of the pixels when they are a view into a larger buffer — so return a copy if you still need it); it is called again whenever the session must be re-sent. Previews carve a proxy of ≤ `proxyMax` pixels (default `DEFAULT_PROXY_MAX_PIXELS` = 1 000 000), `apply` carves at ≤ `carveMax` (default `DEFAULT_CARVE_MAX_PIXELS` = 4 000 000). `idle: false` disables carving ahead. |
 | `configure({ region, mode })` | Set or clear the selection (`regionMask`'s `region`, in the session's pixels; `mode` `'protect' \| 'remove' \| null`). |
-| `preview(plan, onProgress?)` | `Promise<RGBA \| null>`: the result at the session's size, carved on the proxy. A newer preview settles older ones with `null`. |
+| `preview(plan, onProgress?)` | `Promise<RGBA \| null>`: the result at the session's size, carved on the proxy. A newer preview, a `configure`, an `apply` or a new `open` settles older ones with `null`. |
 | `apply(plan, { original? }, onProgress?)` | `Promise<{ working, original }>`: carved at `carveMax` and projected onto the session's pixels and, optionally, onto `original` — RGBA pixels or a promise of them (carving starts before it arrives). |
 | `cancel()` | Stop a running `apply` (it rejects with `SeamCancelledError`); the next call starts afresh. |
 | `close()` / `dispose()` | End the session / release the worker for good. |

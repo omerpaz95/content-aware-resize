@@ -10,7 +10,8 @@
  *   runner.open({ getPixels, proxyMax, carveMax, idle })   // the image; getPixels() → {data: Uint8ClampedArray, width, height}
  *                                          // idle: false = never carve ahead (a one-shot Apply)
  *   runner.configure({ region, mode })     // the selection (see seamEngine.js), or nulls
- *   runner.preview(plan, onProgress)       // → Promise<{data, width, height} | null (superseded)>
+ *   runner.preview(plan, onProgress)       // → Promise<{data, width, height} | null (superseded by a newer
+ *                                          //   preview, a configure, an apply or a new image)>
  *   runner.apply(plan, { original }, onProgress)
  *                                          // → Promise<{ working, original|null }> as {data, width, height}
  *                                          // original: pixels, a Promise of pixels|null, or null — the
@@ -21,7 +22,8 @@
  * The runner remembers the session provider and the config, so after a
  * cancel (which kills the worker and everything it held) or a crash the
  * next call rebuilds the worker and re-sends both — callers never have to.
- * `getPixels` is called for every (re)send, and its buffer is transferred.
+ * `getPixels` is called for every (re)send, and its buffer is transferred
+ * (a copy of the pixels instead when they are a view into a larger buffer).
  */
 import { createSeamEngine } from './seamEngine.js'
 
@@ -58,6 +60,18 @@ function defaultCreateWorker() {
   return new Worker(new URL('./seamWorker.js', import.meta.url), { type: 'module' })
 }
 
+/**
+ * The ArrayBuffer to send for `{data, width, height}` pixels: their own
+ * buffer when the pixels are exactly all of it, else a copy of just the
+ * pixels — the engine reads a buffer from its start, and transferring a
+ * shared buffer would detach whatever else lives in it (a subarray, a
+ * pooled Node Buffer).
+ */
+function pixelBuffer({ data, width, height }) {
+  const bytes = new Uint8ClampedArray(data.buffer, data.byteOffset, width * height * 4)
+  return bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength ? bytes.buffer : bytes.slice().buffer
+}
+
 export class SeamCancelledError extends Error {
   constructor() {
     super('cancelled')
@@ -92,6 +106,11 @@ export function createSeamRunner({ forceInProcess = false, createWorker: makeWor
     if (msg.type === 'error') job.reject(new Error(msg.message || 'seam carving failed'))
     else if (msg.type === 'preview') job.resolve(toImage(msg))
     else if (msg.type === 'applied') job.resolve({ working: toImage(msg.working), original: msg.original ? toImage(msg.original) : null })
+  }
+
+  /** Settle every pending preview with null: the engine drops a superseded one without replying. */
+  const supersedePreviews = () => {
+    for (const [key, job] of pending) if (job.kind === 'preview') { pending.delete(key); job.resolve(null) }
   }
 
   const dropPending = (error) => {
@@ -132,10 +151,11 @@ export function createSeamRunner({ forceInProcess = false, createWorker: makeWor
     if (!sessionSent && source) {
       const pixels = source.getPixels()
       if (!pixels) throw new Error('image pixels unavailable')
+      const buffer = pixelBuffer(pixels)
       send({
-        type: 'session', buffer: pixels.data.buffer, width: pixels.width, height: pixels.height,
+        type: 'session', buffer, width: pixels.width, height: pixels.height,
         proxyMax: source.proxyMax, carveMax: source.carveMax, idle: source.idle ? idleWorkFor(!!worker) : 'none',
-      }, [pixels.data.buffer])
+      }, [buffer])
       if (config) send({ type: 'config', ...config })
       sessionSent = true
     }
@@ -167,13 +187,14 @@ export function createSeamRunner({ forceInProcess = false, createWorker: makeWor
     configure(next) {
       if (disposed) return
       config = { region: next.region ?? null, mode: next.mode ?? null }
+      supersedePreviews()
       if (worker || engine) send({ type: 'config', ...config })
     },
 
     preview(plan, onProgress) {
       if (disposed) return Promise.resolve(null)
       // Only the latest preview matters: settle the older ones now.
-      for (const [key, job] of pending) if (job.kind === 'preview') { pending.delete(key); job.resolve(null) }
+      supersedePreviews()
       return new Promise((resolve, reject) => {
         try { ensure() } catch (e) { reject(e); return }
         const id = ++seq
@@ -184,6 +205,8 @@ export function createSeamRunner({ forceInProcess = false, createWorker: makeWor
 
     apply(plan, { original = null } = {}, onProgress) {
       if (disposed) return Promise.reject(new Error('seam runner disposed'))
+      // An apply makes every preview stale.
+      supersedePreviews()
       return new Promise((resolve, reject) => {
         try { ensure() } catch (e) { reject(e); return }
         const id = ++seq
@@ -192,7 +215,10 @@ export function createSeamRunner({ forceInProcess = false, createWorker: makeWor
         if (original == null) return
         Promise.resolve(original).catch(() => null).then((px) => {
           if (!pending.has(id)) return // cancelled or settled meanwhile
-          if (px) send({ type: 'original', seq: id, buffer: px.data.buffer, width: px.width, height: px.height }, [px.data.buffer])
+          if (px) {
+            const buffer = pixelBuffer(px)
+            send({ type: 'original', seq: id, buffer, width: px.width, height: px.height }, [buffer])
+          }
           else send({ type: 'original', seq: id, buffer: null })
         })
       })

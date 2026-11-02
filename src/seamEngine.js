@@ -35,9 +35,11 @@
  * Energy is always forward energy (Rubinstein et al. 2008): it is what
  * photographs need.
  *
- * A newer preview makes an older one stale; it stops at its next slice.
+ * A newer preview makes an older one stale; it stops at its next slice and
+ * never replies. So do a running apply, a config, a session and a drop.
  * An apply makes every preview stale and is never superseded — cancelling
- * one is `worker.terminate()` (or, in-process, `cancel()`).
+ * one is `worker.terminate()` (or, in-process, `cancel()`). An apply keeps
+ * the session and config it started with.
  * Between messages the engine carves ahead ("warm"): the current plan's
  * first stage, then (idle = 'all') Apply's own carve; after a new session or
  * config, both axes of the proxy. Carvers are deterministic in (image, mask,
@@ -66,8 +68,8 @@ export function createSeamEngine(post, { yieldNow = () => new Promise((r) => set
   let carveMax = 0        // Apply's carve resolution
   let idleWork = 'none'   // see the protocol above
   let latestPreview = 0
-  let applying = false
-  let cancelled = false
+  const applies = new Set() // running applies, each { cancelled }
+  let pipelineGen = 0     // bumped by every session, config and drop: a preview started before one is stale
   let generation = 0      // bumped on every message; stops the warm loop
   const originals = new Map() // apply seq → the original, or the resolver waiting for it
 
@@ -77,8 +79,8 @@ export function createSeamEngine(post, { yieldNow = () => new Promise((r) => set
   }
   const packed = ({ buffer, width, height }) => packImage({ data: new Uint8ClampedArray(buffer), width, height })
 
-  /** The selection's MASK_* plane at `width × height` (null without one). */
-  const maskAt = (width, height) => regionMask(config.region, config.mode, working.width, working.height, width, height)
+  /** The selection's MASK_* plane at `width × height` (null without one), for `cfg` on the `from` image. */
+  const maskAt = (width, height, cfg = config, from = working) => regionMask(cfg.region, cfg.mode, from.width, from.height, width, height)
 
   const workingMaskFor = () => {
     if (!workingMask) workingMask = maskAt(working.width, working.height)
@@ -86,6 +88,7 @@ export function createSeamEngine(post, { yieldNow = () => new Promise((r) => set
   }
 
   const rebuild = () => {
+    pipelineGen++
     pipeline = null
     applyPipe = null
     workingMask = null
@@ -106,7 +109,7 @@ export function createSeamEngine(post, { yieldNow = () => new Promise((r) => set
   /** A context for carving ahead: stale as soon as another message arrives or an Apply runs. */
   const idleCtx = () => {
     const gen = generation
-    return { isStale: () => gen !== generation || applying, yieldNow }
+    return { isStale: () => gen !== generation || applies.size > 0, yieldNow }
   }
 
   /**
@@ -139,9 +142,9 @@ export function createSeamEngine(post, { yieldNow = () => new Promise((r) => set
     else originals.set(msg.seq, { waiting: false, value })
   }
 
-  /** A new session, a drop or a cancel ends a running apply: it stops carving and a wait for its original is released. */
+  /** A new session, a drop or a cancel ends every running apply: it stops carving and a wait for its original is released. */
   const abortApply = () => {
-    cancelled = true
+    for (const job of applies) job.cancelled = true
     for (const entry of originals.values()) if (entry.waiting) entry.resolve(null)
     originals.clear()
   }
@@ -150,7 +153,8 @@ export function createSeamEngine(post, { yieldNow = () => new Promise((r) => set
 
   async function preview(msg) {
     const { seq, plan } = msg
-    const stale = () => seq !== latestPreview || applying
+    const gen = pipelineGen
+    const stale = () => seq !== latestPreview || applies.size > 0 || gen !== pipelineGen
     if (!pipeline) { fail(seq, new Error('no session')); return }
     try {
       const stages = await pipeline.prepare(plan, {
@@ -175,24 +179,27 @@ export function createSeamEngine(post, { yieldNow = () => new Promise((r) => set
 
   async function apply(msg) {
     const { seq, plan, withOriginal } = msg
-    applying = true
-    cancelled = false
+    const job = { cancelled: false }
+    applies.add(job)
     try {
       if (!working || !pipeline) throw new Error('no session')
+      // What this apply started with: a later config or session must not leak into it.
+      const source = working, cfg = config, sourceMask = workingMaskFor()
       const stages = await applyPipeline().prepare(plan, {
-        isStale: () => cancelled,
+        isStale: () => job.cancelled,
         yieldNow,
         onProgress: (fraction) => post({ type: 'progress', seq, fraction: fraction * 0.9 }),
       })
-      if (!stages) throw new Error('cancelled')
-      const out = projectStages(working, stages, { mask: workingMaskFor() })
+      if (!stages || job.cancelled) throw new Error('cancelled')
+      const out = projectStages(source, stages, { mask: sourceMask })
       post({ type: 'progress', seq, fraction: 0.95 })
       const workingBuffer = bytesOf(out)
       const transfer = [workingBuffer]
       let originalResult = null
       const original = withOriginal ? await originalFor(seq) : null
+      if (job.cancelled) throw new Error('cancelled')
       if (original) {
-        const o = projectStages(original, stages, { mask: maskAt(original.width, original.height) })
+        const o = projectStages(original, stages, { mask: maskAt(original.width, original.height, cfg, source) })
         const buffer = bytesOf(o)
         transfer.push(buffer)
         originalResult = { buffer, width: o.width, height: o.height }
@@ -206,7 +213,7 @@ export function createSeamEngine(post, { yieldNow = () => new Promise((r) => set
       fail(seq, e)
     } finally {
       originals.delete(seq)
-      applying = false
+      applies.delete(job)
     }
   }
 

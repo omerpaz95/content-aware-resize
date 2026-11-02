@@ -95,4 +95,63 @@ describe('seamRunner (in-process fallback — Node has no Worker)', () => {
     expect(again.width).toBe(180)
     runner.dispose()
   })
+
+  it('reads pixels held in a view of a larger buffer from the view, and leaves the rest of that buffer alone', async () => {
+    /** 20 × 10 pixels of value 200 at byte 64 of a buffer whose first 64 bytes are 7. */
+    const view = () => {
+      const big = new Uint8ClampedArray(64 + 20 * 10 * 4 + 16).fill(7)
+      const data = big.subarray(64, 64 + 20 * 10 * 4).fill(200)
+      return { big, pixels: { data, width: 20, height: 10 } }
+    }
+    const runner = createSeamRunner()
+    const session = view()
+    runner.open({ getPixels: () => session.pixels, proxyMax: 10_000 })
+    const preview = await runner.preview({ mode: 'resize', fw: 0.8, fh: 1 })
+    expect(new Set(preview.data)).toEqual(new Set([200]))
+    const original = view()
+    const res = await runner.apply({ mode: 'resize', fw: 0.8, fh: 1 }, { original: original.pixels })
+    expect(new Set(res.working.data)).toEqual(new Set([200]))
+    expect(new Set(res.original.data)).toEqual(new Set([200]))
+    // The caller's buffer is intact (a worker would transfer a copy, not it).
+    for (const { big } of [session, original]) {
+      expect(big.buffer.byteLength).toBeGreaterThan(0)
+      expect(new Set(big.subarray(0, 64))).toEqual(new Set([7]))
+    }
+    runner.dispose()
+  })
+
+  it('transfers the caller’s own buffer only when the pixels are all of it', async () => {
+    const posted = []
+    const fakeWorker = {
+      postMessage(msg, transfer) { posted.push({ msg, transfer }) },
+      terminate() {},
+    }
+    const runner = createSeamRunner({ createWorker: () => fakeWorker })
+    const exact = pixels(4, 2)
+    runner.open({ getPixels: () => exact, proxyMax: 100 })
+    expect(posted[0].msg.buffer).toBe(exact.data.buffer)
+    expect(posted[0].transfer).toEqual([exact.data.buffer])
+    const big = new Uint8ClampedArray(64 + 32)
+    const inView = { data: big.subarray(64), width: 4, height: 2 }
+    runner.open({ getPixels: () => inView, proxyMax: 100 })
+    const sent = posted[posted.length - 1]
+    expect(sent.msg.type).toBe('session')
+    expect(sent.msg.buffer).not.toBe(big.buffer)
+    expect(sent.msg.buffer.byteLength).toBe(32)
+    expect(sent.transfer).toEqual([sent.msg.buffer])
+    runner.dispose()
+  })
+
+  it('a preview superseded by a new selection or an Apply settles with null instead of hanging', async () => {
+    const settle = (p) => Promise.race([p, new Promise((r) => setTimeout(() => r('pending'), 300))])
+    for (const next of ['configure', 'apply']) {
+      const runner = createSeamRunner()
+      runner.open({ getPixels: () => pixels(120, 80), proxyMax: 10_000 })
+      const preview = runner.preview({ mode: 'resize', fw: 0.7, fh: 1 })
+      if (next === 'configure') runner.configure({ region: { x: 10, y: 10, w: 30, h: 30 }, mode: 'protect' })
+      else runner.apply({ mode: 'resize', fw: 0.9, fh: 1 }).catch(() => {})
+      expect(await settle(preview)).toBeNull()
+      runner.dispose()
+    }
+  })
 })
