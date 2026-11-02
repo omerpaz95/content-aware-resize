@@ -144,3 +144,49 @@ describe('removeObject', () => {
     await expect(removeObject(photo(40, 40), mask)).rejects.toMatchObject({ code: 'too-large' })
   })
 })
+
+describe('removeObject through a proxy (maxCarvePixels)', () => {
+  // The proxy's mask used to be sampled nearest-neighbour, so a thin object
+  // could vanish from it (nothing removed) or come out narrower (a column
+  // of the object left in every row) — while the call still succeeded.
+  it('removes a 1- or 3-pixel-wide object completely', async () => {
+    for (const w of [1, 3]) {
+      const rect = { x: 100, y: 0, w, h: 400 }
+      const img = photo(400, 400, rect)
+      const mask = regionMask(rect, 'remove', 400, 400, 400, 400)
+      const out = await removeObject(img, mask, { axis: 'x', maxCarvePixels: 40_000 })
+      expect(out.width).toBeLessThan(400)
+      expect(objectPixels(out)).toBe(0)
+    }
+  })
+
+  it('also when the object is thin along the other axis', async () => {
+    const rect = { x: 0, y: 150, w: 400, h: 1 }
+    const img = photo(400, 300, rect)
+    const mask = regionMask(rect, 'remove', 400, 300, 400, 300)
+    const out = await removeObject(img, mask, { axis: 'y', maxCarvePixels: 30_000 })
+    expect(out.height).toBeLessThan(300)
+    expect(objectPixels(out)).toBe(0)
+  })
+})
+
+describe('bad input', () => {
+  /** The call's result, or the error if it threw synchronously. */
+  const call = (fn) => { try { return fn() } catch (e) { return e } }
+
+  it('rejects the returned promise with the documented TypeError instead of throwing at the call', async () => {
+    for (const fn of [
+      () => resize(undefined, { width: 100 }),
+      () => resize(null),
+      () => removeObject(undefined, new Uint8Array(4)),
+      () => removeObject({ width: 2, height: 2 }, new Uint8Array(4)),
+    ]) {
+      const result = call(fn)
+      expect(result).toBeInstanceOf(Promise)
+      await expect(result).rejects.toThrow(/expected \{data: Uint8ClampedArray, width, height\}/)
+    }
+    const shortMask = call(() => removeObject(photo(10, 10), new Uint8Array(5).fill(MASK_REMOVE)))
+    expect(shortMask).toBeInstanceOf(Promise)
+    await expect(shortMask).rejects.toThrow(/mask must have one entry per pixel/)
+  })
+})

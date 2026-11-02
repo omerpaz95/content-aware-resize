@@ -5,16 +5,27 @@
  * can carve a smaller proxy of a big image and project the seams onto the
  * full-resolution pixels (`maxCarvePixels`).
  */
-import { packImage, MASK_REMOVE } from './seamCarver.js'
+import { packImage, MASK_NONE, MASK_PROTECT, MASK_REMOVE } from './seamCarver.js'
 import { createPipeline, projectStages, downsample, fitPixels } from './seamPipeline.js'
 import { removalAxis } from './seamSizing.js'
 
-/** `{data: Uint8ClampedArray, width, height}` → packed pixels, copying only when the bytes can't be viewed as 32-bit words. */
-function toPacked(image) {
-  const { data, width, height } = image
+/** Throws the documented TypeError unless `image` is `{data, width, height}` RGBA pixels. */
+function checkImage(image) {
+  const { data, width, height } = image ?? {}
   if (!data || !(width > 0) || !(height > 0) || data.length < width * height * 4) {
     throw new TypeError('content-aware-resize: expected {data: Uint8ClampedArray, width, height} RGBA pixels')
   }
+}
+
+/** Throws unless `mask` is null or has one entry per pixel of a `W × H` image. */
+function checkMask(mask, W, H) {
+  if (mask && mask.length !== W * H) throw new TypeError('content-aware-resize: mask must have one entry per pixel')
+}
+
+/** `{data: Uint8ClampedArray, width, height}` → packed pixels, copying only when the bytes can't be viewed as 32-bit words. */
+function toPacked(image) {
+  checkImage(image)
+  const { data, width, height } = image
   const bytes = data.byteOffset % 4 === 0 ? data : new Uint8ClampedArray(data)
   return packImage({ data: bytes, width, height })
 }
@@ -33,13 +44,30 @@ function abortError() {
   return e
 }
 
-/** A MASK_* plane resampled (nearest neighbour) from `W × H` to `w × h`. */
+/**
+ * A MASK_* plane scaled down from `W × H` to `w × h`, conservatively: a
+ * pixel takes the strongest value anywhere in its footprint (MASK_REMOVE,
+ * then MASK_PROTECT), so a thin object or a thin protected line never
+ * vanishes from the smaller plane. The proxy then carves at least as many
+ * seams as the full-size removal needs.
+ */
 function scaleMask(mask, W, H, w, h) {
   if (!mask || (w === W && h === H)) return mask
+  const rank = (v) => (v === MASK_REMOVE ? 2 : v === MASK_PROTECT ? 1 : 0)
   const out = new Uint8Array(w * h)
   for (let y = 0; y < h; y++) {
-    const sy = Math.min(H - 1, Math.floor(((y + 0.5) * H) / h))
-    for (let x = 0; x < w; x++) out[y * w + x] = mask[sy * W + Math.min(W - 1, Math.floor(((x + 0.5) * W) / w))]
+    const y0 = Math.floor((y * H) / h), y1 = Math.max(y0 + 1, Math.min(H, Math.ceil(((y + 1) * H) / h)))
+    for (let x = 0; x < w; x++) {
+      const x0 = Math.floor((x * W) / w), x1 = Math.max(x0 + 1, Math.min(W, Math.ceil(((x + 1) * W) / w)))
+      let best = MASK_NONE
+      for (let yy = y0; yy < y1 && best !== MASK_REMOVE; yy++) {
+        for (let xx = x0; xx < x1; xx++) {
+          const v = mask[yy * W + xx]
+          if (rank(v) > rank(best)) { best = v; if (best === MASK_REMOVE) break }
+        }
+      }
+      out[y * w + x] = best
+    }
   }
   return out
 }
@@ -64,7 +92,7 @@ async function run(image, mask, plan, { maxCarvePixels = Infinity, onProgress, s
   if (signal?.aborted) throw abortError()
   const packed = toPacked(image)
   const { width: W, height: H } = packed
-  if (mask && mask.length !== W * H) throw new TypeError('content-aware-resize: mask must have one entry per pixel')
+  checkMask(mask, W, H)
   const size = fitPixels(W, H, maxCarvePixels)
   const carveImage = downsample(packed, size.width, size.height)
   const pipeline = createPipeline({ image: carveImage, mask: scaleMask(mask, W, H, size.width, size.height) })
@@ -105,7 +133,8 @@ async function run(image, mask, plan, { maxCarvePixels = Infinity, onProgress, s
  * @returns {Promise<ImageData|{data: Uint8ClampedArray, width: number, height: number}>}
  *   an `ImageData` where that constructor exists, else a plain object of the same shape
  */
-export function resize(image, { width, height, mask = null, ...opts } = {}) {
+export async function resize(image, { width, height, mask = null, ...opts } = {}) {
+  checkImage(image)
   const tw = width ?? image.width
   const th = height ?? image.height
   return run(image, mask, { mode: 'resize', fw: tw / image.width, fh: th / image.height }, opts)
@@ -127,7 +156,9 @@ export function resize(image, { width, height, mask = null, ...opts } = {}) {
  * @param {AbortSignal} [opts.signal]
  * @returns {Promise<ImageData|{data: Uint8ClampedArray, width: number, height: number}>}
  */
-export function removeObject(image, mask, { axis, keepSize = false, ...opts } = {}) {
+export async function removeObject(image, mask, { axis, keepSize = false, ...opts } = {}) {
+  checkImage(image)
+  checkMask(mask, image.width, image.height)
   const box = mask ? removeBox(mask, image.width, image.height) : null
   if (!box) return run(image, mask, { mode: 'resize', fw: 1, fh: 1 }, opts)
   const chosen = axis ?? removalAxis(box, image.width, image.height).axis
